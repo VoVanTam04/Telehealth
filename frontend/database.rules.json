@@ -1,0 +1,15 @@
+{
+  "rules": {
+    "chats": {
+      "$roomId": {
+        ".read": true,
+        ".write": true
+      }
+    },
+    "rt": {
+      ".read": true,
+      ".write": true
+    }
+  }
+}
+

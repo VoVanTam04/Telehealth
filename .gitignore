@@ -1,0 +1,74 @@
+﻿# ================== GLOBAL ==================
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+
+# IDE / Editor
+.vscode/
+.idea/
+
+# ================== FLUTTER (frontend) ==================
+.dart_tool/
+.packages
+.pub-cache/
+build/
+.flutter-plugins
+.flutter-plugins-dependencies
+
+# Android host (nếu có)
+android/.gradle/
+android/.idea/
+android/local.properties
+android/key.properties
+android/app/**/*.keystore
+android/app/**/*.jks
+
+# iOS
+ios/Pods/
+ios/.symlinks/
+ios/Flutter/Generated.xcconfig
+ios/Flutter/App.framework
+ios/Flutter/Flutter.framework
+ios/Flutter/Flutter.podspec
+
+# Web (nếu có)
+build/web/
+
+# ================== NESTJS / NODE (backend) ==================
+backend/node_modules/
+backend/dist/
+backend/coverage/
+backend/npm-debug.log*
+backend/yarn-error.log*
+backend/pnpm-lock.yaml
+
+# Môi trường & bí mật
+backend/.env
+backend/.env.*
+telehealth/backend/.env
+telehealth/backend/.env.*
+
+# Khóa/keys & file nhạy cảm
+backend/keys/**
+!backend/keys/.gitkeep
+
+# Firebase/service account credentials
+backend/firebase-admin.json
+backend/service-account.json
+
+# Uploads/runtime (giữ chỗ)
+backend/uploads/**
+!backend/uploads/.gitkeep
+
+# ================== FLUTTER (frontend) secrets ==================
+frontend/.env
+frontend/.env.*
+frontend/firebase_options.dart
+frontend/android/local.properties
+frontend/android/key.properties
+
+# ================== MISC ==================
+# Database files (nếu có)
+*.sqlite
+*.sqlite3

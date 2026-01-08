@@ -1,0 +1,25 @@
+{
+  "flutter": {
+    "platforms": {
+      "android": {
+        "default": {
+          "projectId": "chat-realtime-c7106",
+          "appId": "1:308562161077:android:9fbff15590a1fa452d7dfc",
+          "fileOutput": "android/app/google-services.json"
+        }
+      },
+      "dart": {
+        "lib/firebase_options.dart": {
+          "projectId": "chat-realtime-c7106",
+          "configurations": {
+            "android": "1:308562161077:android:9fbff15590a1fa452d7dfc",
+            "ios": "1:308562161077:ios:TODO_IOS_APP_ID",
+            "macos": "1:308562161077:ios:TODO_IOS_APP_ID",
+            "web": "1:308562161077:web:TODO_WEB_APP_ID",
+            "windows": "1:308562161077:web:TODO_WEB_APP_ID"
+          }
+        }
+      }
+    }
+  }
+}

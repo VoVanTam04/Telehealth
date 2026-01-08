@@ -1,0 +1,919 @@
+import {
+  Injectable,
+  BadRequestException,
+  NotFoundException,
+  Logger,
+} from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
+import { Repository, In, Between } from 'typeorm';
+import { Appointment } from './appointment.entity';
+import { UsersService } from '../user/users.service';
+import { MailService } from '../mail/mail.service';
+import { RealtimeGateway } from '../realtime/realtime.gateway';
+import { FcmService } from '../notifications/fcm.service';
+import { getDatabase } from 'firebase-admin/database';
+import { ensureFirebaseAdmin } from '../core/firebase-admin';
+import { CreateAppointmentDto } from './dto/create-appointment.dto';
+import { UpdateStatusDto } from './dto/update-status.dto';
+import { ListPendingQueryDto } from './dto/list-pending.query.dto';
+import { ApproveAppointmentDto } from './dto/approve-appointment.dto';
+import { RejectAppointmentDto } from './dto/reject-appointment.dto';
+
+// Bank map
+const BANK_BIN: Record<string, string> = {
+  vietcombank: '970436',
+  bidv: '970418',
+  vietinbank: '970415',
+  agribank: '970405',
+  techcombank: '970407',
+  sacombank: '970403',
+  tpbank: '970423',
+  mbbank: '970422',
+  vpbank: '970432',
+  acb: '970416',
+  hdbank: '970437',
+  vib: '970441',
+  ocb: '970448',
+  seabank: '970440',
+};
+
+function normalizeBankKey(bank?: string | null) {
+  return (bank ?? '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, '');
+}
+
+@Injectable()
+export class AppointmentsService {
+  private readonly logger = new Logger(AppointmentsService.name);
+
+  constructor(
+    @InjectRepository(Appointment)
+    private readonly repo: Repository<Appointment>,
+    private readonly usersService: UsersService,
+    private readonly mailService: MailService,
+    private readonly rt: RealtimeGateway,
+    private readonly fcm: FcmService,
+  ) {}
+
+  /** ------------------------------------------------------------------
+   * Mirror sang Firebase cho bệnh nhân
+   * -------------------------------------------------------------------*/
+  private async mirrorToPatient(appt: Appointment) {
+    try {
+      const patientId = Number(appt.patientId ?? 0);
+      if (!patientId) return;
+      ensureFirebaseAdmin();
+      const db = getDatabase();
+      const ref = db.ref(`rt/appts/patient/${patientId}/${appt.id}`);
+      await ref.update({
+        status: appt.status,
+        paymentStatus: appt.paymentStatus ?? 'UNPAID',
+        time: appt.estimatedStartTime
+          ? new Date(appt.estimatedStartTime).getTime()
+          : appt.appointmentTime
+          ? new Date(appt.appointmentTime).getTime()
+          : null,
+        amount: appt.amount ?? null,
+        doctorId: appt.doctorId ?? null,
+        doctorComment: appt.doctorComment ?? null,
+        rejectReason: appt.rejectReason ?? null,
+      });
+    } catch (err) {
+      this.logger.warn(`mirrorToPatient failed for appt ${appt.id}: ${err}`);
+    }
+  }
+
+  private async removeMirrorFromPatient(appt: Appointment) {
+    try {
+      const patientId = Number(appt.patientId ?? 0);
+      if (!patientId) return;
+      ensureFirebaseAdmin();
+      const db = getDatabase();
+      await db.ref(`rt/appts/patient/${patientId}/${appt.id}`).remove();
+    } catch (err) {
+      this.logger.warn(
+        `removeMirrorFromPatient failed for appt ${appt.id}: ${err}`,
+      );
+    }
+  }
+
+  /** ------------------------------------------------------------------
+   * Helpers: khung giờ làm việc & dồn lịch
+   * -------------------------------------------------------------------*/
+
+  // Ghép 1 ngày và chuỗi giờ "HH:mm"
+  private combineDateAndTime(baseDate: Date, timeStr: string): Date {
+    const [hRaw, mRaw] = (timeStr || '00:00').split(':');
+    const h = parseInt(hRaw, 10) || 0;
+    const m = parseInt(mRaw, 10) || 0;
+    const d = new Date(baseDate);
+    d.setHours(h, m, 0, 0);
+    return d;
+  }
+
+  // Lấy khung giờ làm việc + độ dài slot mặc định của bác sĩ
+  private getWorkingWindowForDoctor(doctor: any, day: Date) {
+    const startStr = (doctor.workStart ?? '08:00').toString();
+    const endStr = (doctor.workEnd ?? '17:00').toString();
+
+    let slotMinutes = Number(doctor.slotIntervalMin ?? 30);
+    if (!Number.isFinite(slotMinutes)) slotMinutes = 30;
+    slotMinutes = Math.max(10, Math.min(180, Math.trunc(slotMinutes)));
+
+    const workStart = this.combineDateAndTime(day, startStr);
+    const workEnd = this.combineDateAndTime(day, endStr);
+
+    if (workEnd.getTime() <= workStart.getTime()) {
+      workStart.setHours(8, 0, 0, 0);
+      workEnd.setHours(17, 0, 0, 0);
+    }
+
+    return { workStart, workEnd, slotMinutes };
+  }
+
+  /**
+   * Dồn lịch 1 ngày:
+   *  - Lấy tất cả PENDING/CONFIRMED/COMPLETED trong ngày đó.
+   *  - Ca COMPLETED: giữ actualStart/End, current = actualEnd + 5'.
+   *  - Ca chưa xong: đẩy lên max(current, workStart), tôn trọng durationMinutes.
+   *  - Không cho vượt workEnd.
+   */
+  private async reflowDoctorDaySchedule(doctorId: number, date: Date) {
+    if (!doctorId || !date) return;
+
+    try {
+      const doctor: any = await this.usersService.findOne(doctorId);
+      if (!doctor) return;
+
+      const day = new Date(date);
+      day.setHours(0, 0, 0, 0);
+
+      const dayStart = new Date(day);
+      const dayEnd = new Date(day);
+      dayEnd.setHours(23, 59, 59, 999);
+
+      const { workStart, workEnd, slotMinutes } =
+        this.getWorkingWindowForDoctor(doctor, day);
+
+      const list = await this.repo.find({
+        where: {
+          doctorId,
+          appointmentTime: Between(dayStart, dayEnd),
+          status: In(['PENDING', 'CONFIRMED', 'COMPLETED']),
+        },
+        order: { appointmentTime: 'ASC', id: 'ASC' },
+      });
+
+      const bufferMinutes = 5;
+      let current = new Date(workStart);
+
+      for (const appt of list) {
+        const duration = appt.durationMinutes || slotMinutes;
+
+        // Ca đã COMPLETED: chốt block theo actualStart/End, không dồn
+        if (appt.status === 'COMPLETED' && appt.actualEndTime) {
+          if (!appt.actualStartTime) {
+            appt.actualStartTime = new Date(
+              appt.actualEndTime.getTime() - duration * 60_000,
+            );
+          }
+          appt.estimatedStartTime =
+            appt.actualStartTime || appt.appointmentTime || workStart;
+          appt.estimatedEndTime = appt.actualEndTime;
+
+          current = new Date(
+            appt.actualEndTime.getTime() + bufferMinutes * 60_000,
+          );
+          continue;
+        }
+
+        // Các ca chưa hoàn thành: đẩy lên sớm nhất có thể
+        let candidate = new Date(current);
+        if (candidate < workStart) candidate = new Date(workStart);
+
+        const estEnd = new Date(candidate.getTime() + duration * 60_000);
+        if (estEnd > workEnd) {
+          break;
+        }
+
+        appt.estimatedStartTime = candidate;
+        appt.estimatedEndTime = estEnd;
+
+        current = new Date(estEnd.getTime() + bufferMinutes * 60_000);
+      }
+
+      await this.repo.save(list);
+    } catch (err) {
+      this.logger.error(
+        `reflowDoctorDaySchedule error for doctor ${doctorId}`,
+        err instanceof Error ? err.stack : String(err),
+      );
+    }
+  }
+
+  /** ------------------------------------------------------------------
+   * CRUD cơ bản
+   * -------------------------------------------------------------------*/
+
+  async findOne(id: number) {
+    return this.repo.findOne({ where: { id } });
+  }
+
+  async remove(id: number) {
+    const appt = await this.repo.findOne({ where: { id } });
+    if (!appt) return { affected: 0 };
+    await this.repo.remove(appt);
+    await this.removeMirrorFromPatient(appt);
+    return { affected: 1 };
+  }
+
+  /** ------------------------------------------------------------------
+   * Create
+   * -------------------------------------------------------------------*/
+  async create(dto: CreateAppointmentDto) {
+    this.logger.debug(
+      'AppointmentsService.create dto=' + JSON.stringify(dto),
+    );
+
+    try {
+      const at = new Date(dto.appointmentTime);
+      const now = new Date();
+      if (isNaN(at.getTime())) {
+        throw new BadRequestException('appointmentTime is invalid');
+      }
+      if (at.getTime() < now.getTime()) {
+        throw new BadRequestException('appointmentTime must be in the future');
+      }
+
+      // 1 slot chỉ cho 1 bệnh nhân (theo appointmentTime gốc)
+      const conflict = await this.repo.findOne({
+        where: {
+          doctorId: dto.doctorId,
+          appointmentTime: at,
+          status: In(['PENDING', 'CONFIRMED']),
+        },
+      });
+      if (conflict) {
+        throw new BadRequestException('This time slot is already booked');
+      }
+
+      const doctor = await this.usersService.findOne(dto.doctorId);
+      if (!doctor) throw new NotFoundException('Doctor not found');
+      if (!doctor.bank || !doctor.bankAccount) {
+        throw new BadRequestException('Doctor has no bank info');
+      }
+
+      const amount = dto.amount ?? Number(doctor.fee ?? 0);
+
+      let durationMinutes = Number(doctor.slotIntervalMin ?? 30);
+      if (!Number.isFinite(durationMinutes)) durationMinutes = 30;
+      durationMinutes = Math.max(10, Math.min(180, Math.trunc(durationMinutes)));
+
+      const day = new Date(at);
+      day.setHours(0, 0, 0, 0);
+      const dayStart = new Date(day);
+      const dayEnd = new Date(day);
+      dayEnd.setHours(23, 59, 59, 999);
+
+      const existingInDay = await this.repo.find({
+        where: {
+          doctorId: dto.doctorId,
+          appointmentTime: Between(dayStart, dayEnd),
+          status: In(['PENDING', 'CONFIRMED', 'COMPLETED']),
+        },
+        order: { orderIndex: 'ASC', id: 'ASC' },
+      });
+
+      const orderIndex =
+        existingInDay.length === 0
+          ? 1
+          : (existingInDay[existingInDay.length - 1].orderIndex ?? 0) + 1;
+
+      const estimatedStartTime = at;
+      const estimatedEndTime = new Date(
+        estimatedStartTime.getTime() + durationMinutes * 60_000,
+      );
+
+      const created = this.repo.create({
+        patientId: dto.patientId,
+        doctorId: dto.doctorId,
+        appointmentTime: at,
+        orderIndex,
+        durationMinutes,
+        estimatedStartTime,
+        estimatedEndTime,
+        note: dto.note ?? null,
+        reason: dto.reason ?? null,
+        symptoms: dto.symptoms ?? null,
+        attachments: dto.attachments ? JSON.stringify(dto.attachments) : null,
+        status: 'PENDING',
+        amount,
+        doctorBank: doctor.bank,
+        doctorBankAccount: doctor.bankAccount,
+      });
+
+      const saved = await this.repo.save(created);
+
+      // dồn lại lịch trong ngày
+      await this.reflowDoctorDaySchedule(dto.doctorId, at);
+
+      this.rt.emitToDoctor(dto.doctorId, 'appointment.created', {
+        id: saved.id,
+        time: saved.appointmentTime,
+        patientId: saved.patientId,
+        doctorId: saved.doctorId,
+        status: saved.status,
+        amount: saved.amount,
+        paymentStatus: saved.paymentStatus ?? 'UNPAID',
+      });
+
+      await this.mirrorToPatient(saved);
+
+      try {
+        const patient = dto.patientId
+          ? await this.usersService.findOne(dto.patientId)
+          : null;
+        const vnTime = saved.appointmentTime
+          ? new Date(saved.appointmentTime).toLocaleString('vi-VN', {
+              hour12: false,
+            })
+          : '';
+        await this.fcm.sendToUser(
+          Number(doctor.id),
+          {
+            title: 'Lịch hẹn mới',
+            body: `Bệnh nhân ${
+              patient?.name ?? `#${dto.patientId}`
+            } đặt lịch${vnTime ? ' lúc ' + vnTime : ''}.`,
+          },
+          {
+            type: 'appointment_created',
+            appointmentId: String(saved.id),
+          },
+        );
+      } catch (e) {
+        this.logger.debug(`FCM notify doctor ${doctor.id} failed: ${e}`);
+      }
+
+      return saved;
+    } catch (err) {
+      this.logger.error(
+        'AppointmentsService.create error',
+        err instanceof Error ? err.stack : String(err),
+      );
+      if (err instanceof BadRequestException || err instanceof NotFoundException) {
+        throw err;
+      }
+      throw new BadRequestException(
+        'Create appointment failed: ' +
+          ((err as any)?.message ?? String(err)),
+      );
+    }
+  }
+
+  /** ------------------------------------------------------------------
+   * Danh sách "của tôi"
+   * -------------------------------------------------------------------*/
+  async findMine(role: 'patient' | 'doctor', userId: number, status?: string) {
+    const qb = this.repo
+      .createQueryBuilder('a')
+      .leftJoin('users', 'u', 'a.doctorId = u.id')
+      .select([
+        'a.id AS a_id',
+        'a.patientId AS a_patientId',
+        'a.doctorId AS a_doctorId',
+        'a.appointmentTime AS a_appointmentTime',
+        'a.estimatedStartTime AS a_estimatedStartTime',
+        'a.estimatedEndTime AS a_estimatedEndTime',
+        'a.actualStartTime AS a_actualStartTime',
+        'a.actualEndTime AS a_actualEndTime',
+        'a.durationMinutes AS a_durationMinutes',
+        'a.reason AS a_reason',
+        'a.symptoms AS a_symptoms',
+        'a.note AS a_note',
+        'a.attachments AS a_attachments',
+        'a.amount AS a_amount',
+        'a.paymentStatus AS a_paymentStatus',
+        'a.paymentRef AS a_paymentRef',
+        'a.status AS a_status',
+        'a.createdAt AS a_createdAt',
+        'a.updatedAt AS a_updatedAt',
+        'a.cancelReason AS a_cancelReason',
+        'a.rejectReason AS a_rejectReason',
+        'a.triageId AS a_triageId',
+        'a.doctorBank AS a_doctorBank',
+        'a.doctorBankAccount AS a_doctorBankAccount',
+        'a.doctorComment AS a_doctorComment',
+        'u.name AS u_name',
+        'u.specialty AS u_specialty',
+        'u.city AS u_city',
+        'u.fee AS u_fee',
+        'u.bank AS u_bank',
+        'u.bankAccount AS u_bankAccount',
+      ]);
+
+    if (role === 'patient') qb.where('a.patientId = :uid', { uid: userId });
+    else if (role === 'doctor') qb.where('a.doctorId = :uid', { uid: userId });
+    else throw new BadRequestException('role must be patient|doctor');
+
+    if (status) qb.andWhere('a.status = :st', { st: status });
+    qb.orderBy('a.appointmentTime', 'DESC');
+
+    const raw = await qb.getRawMany<any>();
+
+    return raw.map((r: any) => {
+      const bank = (r.a_doctorBank ?? r.u_bank ?? '').toString().trim();
+      const bankAccount = (r.a_doctorBankAccount ?? r.u_bankAccount ?? '')
+        .toString()
+        .trim();
+      const bankKey = normalizeBankKey(bank);
+      const bankBin = BANK_BIN[bankKey] ?? null;
+
+      return {
+        id: r.a_id,
+        patientId: r.a_patientId,
+        doctorId: r.a_doctorId,
+        appointmentTime: r.a_appointmentTime,
+        estimatedStartTime: r.a_estimatedStartTime,
+        estimatedEndTime: r.a_estimatedEndTime,
+        actualStartTime: r.a_actualStartTime,
+        actualEndTime: r.a_actualEndTime,
+        durationMinutes: r.a_durationMinutes,
+        reason: r.a_reason ?? null,
+        symptoms: r.a_symptoms ?? null,
+        note: r.a_note ?? null,
+        attachments: r.a_attachments ? JSON.parse(r.a_attachments) : [],
+        amount: r.a_amount ?? null,
+        paymentStatus: r.a_paymentStatus ?? 'UNPAID',
+        paymentRef: r.a_paymentRef ?? null,
+        status: r.a_status,
+        createdAt: r.a_createdAt ?? null,
+        updatedAt: r.a_updatedAt ?? null,
+        cancelReason: r.a_cancelReason ?? null,
+        rejectReason: r.a_rejectReason ?? null,
+        triageId: r.a_triageId ?? null,
+
+        doctorComment: r.a_doctorComment ?? null,
+
+        doctorName: r.u_name ?? '',
+        doctorSpecialty: r.u_specialty ?? '',
+        doctorCity: r.u_city ?? '',
+        doctorFee: Number(r.u_fee ?? 0),
+
+        doctorBank: bank,
+        doctorBankAccount: bankAccount,
+        bankBin,
+      };
+    });
+  }
+
+  /** ------------------------------------------------------------------
+   * Slots: dùng estimatedStartTime/EndTime để khóa
+   * Trả về: [{ time: Date, busy: boolean }, ...]
+   * -------------------------------------------------------------------*/
+  async getDoctorSlots(doctorId: number, dateISO: string) {
+    // parse YYYY-MM-DD thành local date, tránh lệch múi giờ
+    const m = (dateISO || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (!m) throw new BadRequestException('Invalid date (expect YYYY-MM-DD)');
+    const y = parseInt(m[1], 10);
+    const mo = parseInt(m[2], 10) - 1;
+    const d = parseInt(m[3], 10);
+    const day = new Date(y, mo, d);
+
+    const doctor: any = await this.usersService.findOne(doctorId);
+    if (!doctor) throw new NotFoundException('Doctor not found');
+
+    const { workStart, workEnd, slotMinutes } =
+      this.getWorkingWindowForDoctor(doctor, day);
+
+    // Sinh tất cả slot trong khung làm việc
+    const allSlots: Date[] = [];
+    for (
+      let t = workStart.getTime();
+      t <= workEnd.getTime();
+      t += slotMinutes * 60_000
+    ) {
+      allSlots.push(new Date(t));
+    }
+
+    const dayStart = new Date(day);
+    dayStart.setHours(0, 0, 0, 0);
+    const dayEnd = new Date(day);
+    dayEnd.setHours(23, 59, 59, 999);
+
+    const now = new Date();
+    const isToday = now >= dayStart && now <= dayEnd;
+    const bufferMs = 5 * 60 * 1000;
+
+    // Lấy tất cả lịch PENDING/CONFIRMED trong ngày để tạo các block bận
+    const booked = await this.repo.find({
+      where: {
+        doctorId,
+        appointmentTime: Between(dayStart, dayEnd),
+        status: In(['PENDING', 'CONFIRMED']),
+      },
+      select: [
+        'appointmentTime',
+        'estimatedStartTime',
+        'estimatedEndTime',
+        'durationMinutes',
+      ],
+    });
+
+    type Block = { start: Date; end: Date };
+    const blocks: Block[] = [];
+
+    for (const a of booked) {
+      const start = a.estimatedStartTime || a.appointmentTime;
+      if (!start) continue;
+
+      let end: Date;
+      if (a.estimatedEndTime) {
+        end = a.estimatedEndTime;
+      } else {
+        const dur = a.durationMinutes || slotMinutes;
+        end = new Date(start.getTime() + dur * 60_000);
+      }
+
+      blocks.push({ start, end });
+    }
+
+    // Mỗi slot: busy nếu rơi vào bất kỳ block nào hoặc đã qua (hôm nay + buffer)
+    const slots = allSlots.map((slotTime) => {
+      const isPastOrSoon =
+        isToday && slotTime.getTime() <= now.getTime() + bufferMs;
+      const overlaps = blocks.some(
+        (b) => slotTime.getTime() >= b.start.getTime()
+          && slotTime.getTime() < b.end.getTime(),
+      );
+
+      return {
+        time: slotTime,
+        busy: isPastOrSoon || overlaps,
+      };
+    });
+
+    return slots;
+  }
+
+  /** ------------------------------------------------------------------
+   * Update status + dồn lịch khi COMPLETED
+   * -------------------------------------------------------------------*/
+  async updateStatus(id: number, dto: UpdateStatusDto) {
+    const appt = await this.repo.findOne({ where: { id } });
+    if (!appt) throw new NotFoundException('Appointment not found');
+
+    const from = appt.status;
+    const to = dto.status;
+    if (from === to) return appt;
+
+    if (from === 'PENDING' && !(to === 'CONFIRMED' || to === 'REJECTED')) {
+      throw new BadRequestException('Invalid transition from PENDING');
+    }
+    if (
+      from === 'CONFIRMED' &&
+      !(to === 'CANCELLED' || to === 'COMPLETED' || to === 'NO_SHOW')
+    ) {
+      throw new BadRequestException('Invalid transition from CONFIRMED');
+    }
+
+    if (to === 'REJECTED') appt.rejectReason = dto.reason ?? null;
+    if (to === 'CANCELLED') appt.cancelReason = dto.reason ?? null;
+
+    if (to === 'COMPLETED') {
+      const now = new Date();
+      const duration = appt.durationMinutes || 30;
+      appt.actualEndTime = now;
+      if (!appt.actualStartTime) {
+        appt.actualStartTime = new Date(
+          now.getTime() - duration * 60_000,
+        );
+      }
+    }
+
+    appt.status = to;
+
+    const saved = await this.repo.save(appt);
+
+    this.rt.emitToDoctor(Number(saved.doctorId ?? 0), 'appointment.status_updated', {
+      id: saved.id,
+      status: saved.status,
+      reason: dto.reason ?? null,
+    });
+
+    await this.mirrorToPatient(saved);
+
+    if (to === 'COMPLETED' && saved.doctorId && saved.appointmentTime) {
+      await this.reflowDoctorDaySchedule(
+        Number(saved.doctorId),
+        saved.appointmentTime,
+      );
+    }
+
+    try {
+      const patientId = Number(saved.patientId ?? 0);
+      if (patientId) {
+        let title = 'Lịch hẹn được cập nhật';
+        let body = 'Trạng thái mới: ' + String(saved.status);
+        if (saved.status === 'CONFIRMED') {
+          title = 'Bác sĩ đã xác nhận lịch hẹn';
+          body = 'Vui lòng chuẩn bị đúng giờ.';
+        } else if (saved.status === 'REJECTED') {
+          title = 'Lịch hẹn bị từ chối';
+          body =
+            dto.reason && dto.reason.trim().length
+              ? `Lý do: ${dto.reason}`
+              : 'Lịch hẹn đã bị từ chối.';
+        } else if (saved.status === 'CANCELLED') {
+          title = 'Lịch hẹn đã bị huỷ';
+          body =
+            dto.reason && dto.reason.trim().length
+              ? `Lý do: ${dto.reason}`
+              : 'Lịch hẹn đã được huỷ.';
+        } else if (saved.status === 'COMPLETED') {
+          title = 'Lịch hẹn đã hoàn thành';
+          body = 'Cảm ơn bạn đã sử dụng dịch vụ.';
+        }
+        await this.fcm.sendToUser(
+          patientId,
+          { title, body },
+          {
+            type: 'appointment_status',
+            appointmentId: String(saved.id),
+            status: String(saved.status),
+          },
+        );
+      }
+    } catch (e) {
+      this.logger.debug(`FCM notify patient update status failed: ${e}`);
+    }
+    return saved;
+  }
+
+  /** ------------------------------------------------------------------
+   * Pending list cho bác sĩ
+   * -------------------------------------------------------------------*/
+  async listPending(q: ListPendingQueryDto) {
+    const page = Math.max(1, Number(q.page ?? 1));
+    const limit = Math.max(1, Math.min(50, Number(q.limit ?? 20)));
+    const [items, total] = await this.repo.findAndCount({
+      where: { doctorId: q.doctorId, status: 'PENDING' },
+      order: { appointmentTime: 'ASC' },
+      skip: (page - 1) * limit,
+      take: limit,
+    });
+
+    const enriched = await Promise.all(
+      items.map(async (a) => {
+        const p = a.patientId
+          ? await this.usersService.findOne(a.patientId)
+          : null;
+        return {
+          id: a.id,
+          appointmentTime: a.appointmentTime,
+          reason: a.reason,
+          symptoms: a.symptoms,
+          note: a.note,
+          createdAt: a.createdAt,
+          patient: p
+            ? {
+                id: p.id,
+                name: p.name,
+                gender: p.gender,
+                birthday: p.birthday,
+                phone: p.phone,
+                avatarUrl: p.avatar,
+              }
+            : null,
+        };
+      }),
+    );
+
+    return { total, page, limit, items: enriched };
+  }
+
+  /** ------------------------------------------------------------------
+   * Chi tiết phiếu cho bác sĩ
+   * -------------------------------------------------------------------*/
+  async getDetailForDoctor(id: number) {
+    const a = await this.repo.findOne({ where: { id } });
+    if (!a) throw new NotFoundException('Appointment not found');
+
+    const p = a.patientId ? await this.usersService.findOne(a.patientId) : null;
+
+    return {
+      id: a.id,
+      appointmentTime: a.appointmentTime,
+      estimatedStartTime: a.estimatedStartTime,
+      estimatedEndTime: a.estimatedEndTime,
+      amount: a.amount,
+      status: a.status,
+      reason: a.reason,
+      symptoms: a.symptoms,
+      note: a.note,
+      attachments: a.attachments ? JSON.parse(a.attachments) : [],
+      patient: p
+        ? {
+            id: p.id,
+            name: p.name,
+            gender: p.gender,
+            birthday: p.birthday,
+            phone: p.phone,
+            avatarUrl: p.avatar,
+          }
+        : null,
+    };
+  }
+
+  /** ------------------------------------------------------------------
+   * Approve / Reject
+   * -------------------------------------------------------------------*/
+  async approve(id: number, dto: ApproveAppointmentDto) {
+    const appt = await this.repo.findOne({ where: { id } });
+    if (!appt) throw new NotFoundException('Appointment not found');
+    if (appt.status !== 'PENDING') {
+      throw new BadRequestException('Only PENDING appointments can be approved');
+    }
+    appt.status = 'CONFIRMED';
+    appt.doctorComment = dto.doctorComment ?? null;
+    const saved = await this.repo.save(appt);
+
+    this.rt.emitToDoctor(Number(saved.doctorId ?? 0), 'appointment.status_updated', {
+      id: saved.id,
+      status: saved.status,
+      doctorComment: saved.doctorComment ?? null,
+    });
+    await this.mirrorToPatient(saved);
+
+    try {
+      const patientId = Number(saved.patientId ?? 0);
+      if (patientId) {
+        await this.fcm.sendToUser(
+          patientId,
+          {
+            title: 'Lịch hẹn đã được xác nhận',
+            body: 'Bác sĩ đã xác nhận lịch hẹn của bạn. Vui lòng chuẩn bị đúng giờ.',
+          },
+          {
+            type: 'appointment_status',
+            appointmentId: String(saved.id),
+            status: 'CONFIRMED',
+          },
+        );
+      }
+    } catch (e) {
+      this.logger.debug(`FCM notify patient approve failed: ${e}`);
+    }
+    return { status: saved.status };
+  }
+
+  async reject(id: number, dto: RejectAppointmentDto) {
+    const appt = await this.repo.findOne({ where: { id } });
+    if (!appt) throw new NotFoundException('Appointment not found');
+    if (appt.status !== 'PENDING') {
+      throw new BadRequestException('Only PENDING appointments can be rejected');
+    }
+    appt.status = 'REJECTED';
+    appt.rejectReason = dto.rejectReason;
+    const saved = await this.repo.save(appt);
+
+    this.rt.emitToDoctor(Number(saved.doctorId ?? 0), 'appointment.status_updated', {
+      id: saved.id,
+      status: saved.status,
+      reason: saved.rejectReason ?? null,
+    });
+    await this.mirrorToPatient(saved);
+
+    try {
+      const patientId = Number(saved.patientId ?? 0);
+      if (patientId) {
+        await this.fcm.sendToUser(
+          patientId,
+          {
+            title: 'Lịch hẹn bị từ chối',
+            body:
+              dto.rejectReason?.trim()?.length
+                ? `Lý do: ${dto.rejectReason}`
+                : 'Lịch hẹn của bạn đã bị từ chối.',
+          },
+          {
+            type: 'appointment_status',
+            appointmentId: String(saved.id),
+            status: 'REJECTED',
+          },
+        );
+      }
+    } catch (e) {
+      this.logger.debug(`FCM notify patient reject failed: ${e}`);
+    }
+
+    return { status: saved.status };
+  }
+
+  /** ------------------------------------------------------------------
+   * Payment
+   * -------------------------------------------------------------------*/
+  async updatePayment(
+    id: number,
+    dto: { paymentStatus: 'UNPAID' | 'PAID'; paymentRef?: string },
+  ) {
+    const appt = await this.repo.findOne({ where: { id } });
+    if (!appt) throw new NotFoundException('Appointment not found');
+
+    if (appt.paymentStatus === 'PAID' && dto.paymentStatus === 'UNPAID') {
+      throw new BadRequestException('Cannot revert a paid appointment');
+    }
+
+    appt.paymentStatus = dto.paymentStatus;
+    appt.paymentRef = dto.paymentRef ?? appt.paymentRef;
+
+    const saved = await this.repo.save(appt);
+
+    this.rt.emitToDoctor(Number(saved.doctorId ?? 0), 'appointment.payment_updated', {
+      id: saved.id,
+      doctorId: saved.doctorId,
+      patientId: saved.patientId,
+      paymentStatus: saved.paymentStatus as 'UNPAID' | 'PAID',
+      paymentRef: saved.paymentRef ?? null,
+      status: saved.status ?? null,
+      amount: saved.amount ?? null,
+    });
+
+    await this.mirrorToPatient(saved);
+    return saved;
+  }
+
+  /** ------------------------------------------------------------------
+   * Cron: auto EXPIRED/CANCELLED
+   * -------------------------------------------------------------------*/
+  async cronCancelOverdue() {
+    const now = new Date();
+
+    const nowMinus10 = new Date(now.getTime() - 10 * 60 * 1000);
+
+    const expiredList = await this.repo
+      .createQueryBuilder('a')
+      .where('a.status = :st', { st: 'CONFIRMED' })
+      .andWhere('a.appointmentTime < :nowMinus10', { nowMinus10 })
+      .getMany();
+
+    for (const a of expiredList) {
+      a.status = 'EXPIRED';
+      a.cancelReason = 'Join window closed (+10m)';
+      await this.repo.save(a);
+      this.rt.emitToDoctor(Number(a.doctorId ?? 0), 'appointment.status_updated', {
+        id: a.id,
+        status: a.status,
+        reason: a.cancelReason,
+      });
+      await this.mirrorToPatient(a);
+    }
+
+    const threshold = new Date(now.getTime() - 60 * 60 * 1000);
+    const toCancel = await this.repo
+      .createQueryBuilder('a')
+      .where('a.status IN (:...st)', { st: ['PENDING', 'CONFIRMED'] })
+      .andWhere('a.appointmentTime < :t', { t: threshold })
+      .andWhere('a.status <> :exp', { exp: 'EXPIRED' })
+      .getMany();
+
+    for (const a of toCancel) {
+      a.status = 'CANCELLED';
+      a.cancelReason = 'Expired by cron (>60m)';
+      await this.repo.save(a);
+      this.rt.emitToDoctor(Number(a.doctorId ?? 0), 'appointment.status_updated', {
+        id: a.id,
+        status: a.status,
+        reason: a.cancelReason,
+      });
+      await this.mirrorToPatient(a);
+    }
+
+    return { expired: expiredList.length, cancelled: toCancel.length };
+  }
+
+  async updateExpiredAppointments() {
+    return this.cronCancelOverdue();
+  }
+
+  /** ------------------------------------------------------------------
+   * Bank info
+   * -------------------------------------------------------------------*/
+  async getDoctorBankInfo(doctorId: number) {
+    const doctor = await this.usersService.findOne(doctorId);
+    if (!doctor) throw new NotFoundException('Doctor not found');
+
+    const bank = String(doctor.bank ?? '').trim();
+    const bankAccount = String(doctor.bankAccount ?? '')
+      .replace(/\D/g, '')
+      .slice(0, 19);
+
+    const bankKey = normalizeBankKey(bank);
+    const bankBin = BANK_BIN[bankKey] ?? null;
+
+    return { bank, bankAccount, bankBin };
+  }
+}
